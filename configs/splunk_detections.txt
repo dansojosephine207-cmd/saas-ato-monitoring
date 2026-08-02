@@ -1,0 +1,137 @@
+SPLUNK SETUP AND DETECTION QUERIES
+Monitoring SaaS application access logs for account takeover indicators
+========================================================================
+
+PART 1: INSTALL SPLUNK
+----------------------
+1. Go to splunk.com, create a free account, download Splunk Enterprise
+   for Windows (.msi installer).
+2. Run the installer. Accept defaults. Set an admin username and password
+   and write them down.
+3. When it finishes, open http://127.0.0.1:8000 in the VM browser and
+   log in. This is Splunk Web.
+
+PART 2: INGEST THE LOGS
+-----------------------
+First, in your project folder:
+    python generate_logs.py
+    python convert_for_splunk.py
+
+Then in Splunk Web, do this TWICE (once per file):
+
+1. Settings > Add Data > Upload
+2. Select splunk/signin_logs.ndjson
+3. On "Set Source Type": choose _json. Splunk should show each line as
+   one event with the fields extracted.
+   IMPORTANT: click "Timestamp" on the left, set Extraction to
+   "Advanced", Timestamp field: timestamp,
+   Timestamp format: %Y-%m-%dT%H:%M:%SZ
+   (If events already show the right dates in the preview, auto
+   detection worked and you can skip this.)
+4. Save the sourcetype as: saas_signin
+5. On "Input Settings": set Index > create a new index called: ato
+6. Review > Submit.
+
+Repeat for audit_logs.ndjson with sourcetype: saas_audit, same index ato.
+
+Verify with this search (time range: All time):
+    index=ato | stats count by sourcetype
+Expected: saas_signin 6494, saas_audit 122.
+
+SET TIME RANGE TO "ALL TIME" FOR EVERY SEARCH BELOW. The events are
+dated June and July 2026, so "Last 24 hours" shows nothing.
+
+PART 3: THE FIVE DETECTIONS IN SPL
+----------------------------------
+
+--- D1: password spray -------------------------------------------------
+One IP failing logins against 10+ distinct accounts within 60 minutes.
+
+index=ato sourcetype=saas_signin status=failure failure_reason=invalid_password
+| bin _time span=60m
+| stats dc(user) AS distinct_accounts values(user_agent) AS user_agent BY _time, ip
+| where distinct_accounts >= 10
+| sort - distinct_accounts
+
+Follow-up: did the spray IP get in?
+
+index=ato sourcetype=saas_signin ip=185.220.101.45 status=success
+| table _time user ip city country user_agent app
+
+--- D2: impossible travel ----------------------------------------------
+Consecutive sign-ins per user whose implied speed exceeds 900 km/h.
+
+index=ato sourcetype=saas_signin status=success
+| sort 0 user _time
+| streamstats current=f last(lat) AS prev_lat last(lon) AS prev_lon
+    last(_time) AS prev_time last(city) AS prev_city BY user
+| eval gap_h = (_time - prev_time) / 3600
+| eval dist_km = 6371 * 2 * asin(sqrt(
+    pow(sin((lat - prev_lat) * pi() / 360), 2)
+    + cos(lat * pi() / 180) * cos(prev_lat * pi() / 180)
+      * pow(sin((lon - prev_lon) * pi() / 360), 2)))
+| eval speed_kmh = round(dist_km / max(gap_h, 0.017), 0)
+| where speed_kmh > 900 AND dist_km > 500
+| table _time user prev_city city dist_km gap_h speed_kmh
+
+--- D3: MFA fatigue ----------------------------------------------------
+5+ denied MFA prompts for one user within 30 minutes.
+
+index=ato sourcetype=saas_signin mfa_result=prompt_denied
+| bin _time span=30m
+| stats count AS denied_prompts BY _time, user, ip, city, country
+| where denied_prompts >= 5
+
+Follow-up: was a prompt approved right after the burst?
+
+index=ato sourcetype=saas_signin user="emma@contoso-nl.com" mfa_result=prompt_approved
+| table _time user ip city country status
+
+--- D4: new country and new device -------------------------------------
+Successful sign-in where BOTH country and user agent are absent from the
+user's 20-day baseline (baseline = before 2026-07-13).
+
+index=ato sourcetype=saas_signin status=success
+| eval phase = if(_time < strptime("2026-07-13T00:00:00Z", "%Y-%m-%dT%H:%M:%SZ"),
+    "baseline", "monitor")
+| eventstats values(eval(if(phase="baseline", country, null()))) AS base_countries
+    values(eval(if(phase="baseline", user_agent, null()))) AS base_agents BY user
+| eval bc = "," . mvjoin(base_countries, ",") . ","
+| eval ba = "|" . mvjoin(base_agents, "|") . "|"
+| eval new_country = if(like(bc, "%," . country . ",%"), 0, 1)
+| eval new_agent   = if(like(ba, "%|" . user_agent . "|%"), 0, 1)
+| where phase="monitor" AND new_country=1 AND new_agent=1
+| table _time user ip city country user_agent base_countries
+
+--- D5: suspicious mailbox rule ----------------------------------------
+Forwarding or delete rules from the audit log.
+
+index=ato sourcetype=saas_audit (operation="New-InboxRule" OR operation="Set-Mailbox")
+    (detail="*forward*" OR detail="*delete*" OR detail="*redirect*")
+| table _time user operation detail ip
+
+PART 4: BUILD THE DASHBOARD
+---------------------------
+1. Run D1. Click Save As > New Dashboard. Name it
+   "ATO monitoring dashboard", panel title "D1 password spray",
+   panel type Statistics Table.
+2. Run each remaining detection and Save As > Existing Dashboard,
+   adding it as a new panel.
+3. Add one summary panel at the top:
+
+index=ato sourcetype=saas_signin
+| timechart span=1d count BY status
+
+   Save it as a Line Chart panel called "Sign-in volume". The failure
+   spike on the spray day is visible on it.
+
+4. Open the dashboard. This is your demo screen and your best
+   screenshot.
+
+PART 5: SCREENSHOTS FOR THE REPORT
+----------------------------------
+1. The dashboard with all panels populated
+2. D1 results table showing the spray IP and 10 accounts
+3. D2 results showing Amsterdam to Singapore at 6627 km/h
+4. D3 results showing emma's 9 denied prompts
+5. The ingest verification search (proves 6,616 events loaded)
