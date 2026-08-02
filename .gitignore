@@ -1,0 +1,41 @@
+# Generated datasets — reproducible by running src/generate_logs.py
+logs/
+splunk/
+alerts.json
+
+# Secrets and credentials — must never be committed
+*.env
+.env
+.env.*
+secrets.*
+credentials.*
+*.key
+*.pem
+*.pfx
+config.local.*
+
+# Large capture files
+*.pcap
+*.pcapng
+*.evtx
+
+# Splunk local state
+splunk_home/
+*.splunkrc
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.Python
+
+# Editors and OS clutter
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
